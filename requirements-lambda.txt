@@ -1,0 +1,2 @@
+# Lambda layer dependency. Keep this in sync with layers/pyarrow-layer.zip.
+pyarrow==20.0.0

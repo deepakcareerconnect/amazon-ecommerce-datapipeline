@@ -1,0 +1,6 @@
+# Local development and test dependencies.
+boto3==1.44.9
+moto[s3,glue,dynamodb]==5.2.6
+pyarrow==20.0.0
+pytest==9.2.0
+PyYAML==6.0.4

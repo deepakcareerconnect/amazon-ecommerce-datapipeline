@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amazon-ecommerce-datapipeline"
+version = "0.1.0"
+description = "Serverless AWS medallion pipeline for DummyJSON e-commerce data"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["lambdas", "."]
+addopts = "-q"
+markers = [
+    "integration: opt-in read-only or explicitly approved AWS integration checks",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
