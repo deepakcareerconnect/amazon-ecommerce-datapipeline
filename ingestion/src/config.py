@@ -22,6 +22,7 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 # AWS configuration
 AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")
 S3_BUCKET = os.getenv("S3_BUCKET", "")
+BRONZE_BUCKET = os.getenv("BRONZE_BUCKET", "")
 
 # Storage mode: local or s3
 STORAGE_MODE = os.getenv("STORAGE_MODE", "local").lower()
