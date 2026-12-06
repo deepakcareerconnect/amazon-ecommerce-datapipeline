@@ -13,10 +13,19 @@ venv/
 # Generated raw data
 ingestion/data/raw/
 
-# Testing
+# Testing and build artifacts
 .pytest_cache/
 .coverage
 htmlcov/
+.aws-sam/
+athena-results/
+ruff_cache/
+.ruff_cache/
+.mypy_cache/
+
+# PyArrow layer build output (rebuild with scripts/build_lambda_layer.ps1)
+layers/pyarrow/
+layers/*.zip
 
 # IDE
 .vscode/

@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+data
+ingestion/data
+layers
+*.zip
+.aws-sam
+htmlcov
+.coverage
+.env
+.env.*
+**/.env
+**/.env.*
