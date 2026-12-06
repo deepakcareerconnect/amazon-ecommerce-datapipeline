@@ -1,0 +1,644 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless daily e-commerce medallion pipeline (raw -> bronze -> silver -> gold -> Glue Catalog).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ecommerce-datapipeline
+    MinLength: 3
+    MaxLength: 40
+    AllowedPattern: "^[a-z0-9][a-z0-9-]*[a-z0-9]$"
+    ConstraintDescription: Use lowercase letters, numbers, and hyphens.
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedPattern: "^[a-z0-9-]+$"
+  RawBucketName:
+    Type: String
+    Default: amazon-ecommerce-raw
+    MinLength: 3
+  DataLakeBucketName:
+    Type: String
+    Default: amazon-ecommerce-data-lake
+    MinLength: 3
+  LambdaRuntime:
+    Type: String
+    Default: python3.12
+    AllowedValues: [python3.12]
+  LambdaMemorySize:
+    Type: Number
+    Default: 512
+    MinValue: 256
+    MaxValue: 3008
+  LambdaTimeout:
+    Type: Number
+    Default: 300
+    MinValue: 30
+    MaxValue: 900
+  LowStockThreshold:
+    Type: Number
+    Default: 20
+    MinValue: 0
+  TopProductsPerCategory:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 20
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+  LockLeaseSeconds:
+    Type: Number
+    Default: 7200
+    MinValue: 300
+  AlertEmail:
+    Type: String
+    Default: ""
+  CreateAthenaWorkGroup:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  AthenaWorkGroupName:
+    Type: String
+    Default: ecommerce-workgroup
+  AthenaResultsPrefix:
+    Type: String
+    Default: athena-results/
+  UpdateCatalogSchema:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  CreateAthenaWorkGroupCondition: !Equals [!Ref CreateAthenaWorkGroup, "true"]
+
+Globals:
+  Function:
+    Runtime: !Ref LambdaRuntime
+    MemorySize: !Ref LambdaMemorySize
+    Timeout: !Ref LambdaTimeout
+    Architectures: [x86_64]
+    Layers: [!Ref PyArrowLayer]
+    Environment:
+      Variables:
+        RAW_BUCKET: !Ref RawBucketName
+        DATA_LAKE_BUCKET: !Ref DataLakeBucketName
+        LOW_STOCK_THRESHOLD: !Ref LowStockThreshold
+        TOP_PRODUCTS_PER_CATEGORY: !Ref TopProductsPerCategory
+        LOCK_TABLE_NAME: !Ref PipelineLockTable
+        LOCK_LEASE_SECONDS: !Ref LockLeaseSeconds
+        SCHEMA_VERSION: "1.0"
+        ENVIRONMENT: !Ref EnvironmentName
+        LOG_LEVEL: INFO
+        UPDATE_CATALOG_SCHEMA: !Ref UpdateCatalogSchema
+
+Resources:
+  PyArrowLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${ProjectName}-pyarrow"
+      Description: Pinned PyArrow 20.0.0 runtime for Parquet processing on Python 3.12.
+      ContentUri: ../layers/pyarrow-layer.zip
+      CompatibleRuntimes: [!Ref LambdaRuntime]
+      RetentionPolicy: Retain
+
+  PipelineLockTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-locks"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: lock_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: lock_key
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expires_at_epoch
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  RawToBronzeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-raw-to-bronze"
+      RetentionInDays: !Ref LogRetentionDays
+
+  BronzeToSilverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-bronze-to-silver"
+      RetentionInDays: !Ref LogRetentionDays
+
+  SilverToGoldLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-silver-to-gold"
+      RetentionInDays: !Ref LogRetentionDays
+
+  RegisterCatalogLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-register-catalog"
+      RetentionInDays: !Ref LogRetentionDays
+
+  LockManagerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-lock-manager"
+      RetentionInDays: !Ref LogRetentionDays
+
+  PipelineStateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${ProjectName}-pipeline"
+      RetentionInDays: !Ref LogRetentionDays
+
+  RawToBronzeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: raw-to-bronze-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${RawBucketName}"
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${RawBucketName}/raw/products/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${RawBucketName}/raw/categories/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/bronze/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-raw-to-bronze:*"
+
+  BronzeToSilverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: bronze-to-silver-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}"
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/bronze/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/silver/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-bronze-to-silver:*"
+
+  SilverToGoldRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: silver-to-gold-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/silver/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/gold/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-silver-to-gold:*"
+
+  RegisterCatalogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: register-catalog-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}"
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/bronze/_manifests/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/bronze/categories/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${DataLakeBucketName}/gold/reports/catalog_registration/*"
+              - Effect: Allow
+                Action:
+                  - glue:CreateDatabase
+                  - glue:GetDatabase
+                  - glue:CreateTable
+                  - glue:GetTable
+                  - glue:UpdateTable
+                  - glue:BatchCreatePartition
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/ecommerce_bronze"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/ecommerce_silver"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/ecommerce_gold"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/ecommerce_bronze/*"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/ecommerce_silver/*"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/ecommerce_gold/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-register-catalog:*"
+
+  LockManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: lock-manager-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PipelineLockTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-lock-manager:*"
+
+  RawToBronzeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: RawToBronzeLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-raw-to-bronze"
+      Description: Convert immutable DummyJSON raw JSON pages into bronze Parquet.
+      CodeUri: ../lambdas/
+      Handler: raw_to_bronze.handler.handler
+      Role: !GetAtt RawToBronzeRole.Arn
+
+  BronzeToSilverFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: BronzeToSilverLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-bronze-to-silver"
+      Description: Validate, normalise, and deterministically deduplicate the daily snapshot.
+      CodeUri: ../lambdas/
+      Handler: bronze_to_silver.handler.handler
+      Role: !GetAtt BronzeToSilverRole.Arn
+
+  SilverToGoldFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: SilverToGoldLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-silver-to-gold"
+      Description: Build dimensions, facts, and category analytics from silver.
+      CodeUri: ../lambdas/
+      Handler: silver_to_gold.handler.handler
+      Role: !GetAtt SilverToGoldRole.Arn
+
+  RegisterCatalogFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: RegisterCatalogLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-register-catalog"
+      Description: Idempotently create Glue databases/tables and register date partitions.
+      CodeUri: ../lambdas/
+      Handler: register_catalog.handler.handler
+      Role: !GetAtt RegisterCatalogRole.Arn
+
+  LockManagerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: LockManagerLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-lock-manager"
+      Description: Acquire, renew, release, and describe the DynamoDB snapshot lock.
+      CodeUri: ../lambdas/
+      Handler: lock_manager.handler.handler
+      Role: !GetAtt LockManagerRole.Arn
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [states.amazonaws.com]
+            Action: [sts:AssumeRole]
+      Policies:
+        - PolicyName: pipeline-orchestration
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [lambda:InvokeFunction]
+                Resource:
+                  - !GetAtt RawToBronzeFunction.Arn
+                  - !Sub "${RawToBronzeFunction.Arn}:*"
+                  - !GetAtt BronzeToSilverFunction.Arn
+                  - !Sub "${BronzeToSilverFunction.Arn}:*"
+                  - !GetAtt SilverToGoldFunction.Arn
+                  - !Sub "${SilverToGoldFunction.Arn}:*"
+                  - !GetAtt RegisterCatalogFunction.Arn
+                  - !Sub "${RegisterCatalogFunction.Arn}:*"
+                  - !GetAtt LockManagerFunction.Arn
+                  - !Sub "${LockManagerFunction.Arn}:*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: "*"
+
+  PipelineStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${ProjectName}-pipeline"
+      Type: STANDARD
+      DefinitionUri: statemachine/pipeline.asl.json
+      DefinitionSubstitutions:
+        RawToBronzeFunctionArn: !GetAtt RawToBronzeFunction.Arn
+        BronzeToSilverFunctionArn: !GetAtt BronzeToSilverFunction.Arn
+        SilverToGoldFunctionArn: !GetAtt SilverToGoldFunction.Arn
+        RegisterCatalogFunctionArn: !GetAtt RegisterCatalogFunction.Arn
+        LockManagerFunctionArn: !GetAtt LockManagerFunction.Arn
+      Role: !GetAtt StateMachineRole.Arn
+      Logging:
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt PipelineStateMachineLogGroup.Arn
+        IncludeExecutionData: true
+        Level: ALL
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Condition: CreateAthenaWorkGroupCondition
+    Properties:
+      Name: !Ref AthenaWorkGroupName
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 1073741824
+        RequesterPaysEnabled: false
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${DataLakeBucketName}/${AthenaResultsPrefix}"
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      TopicName: !Sub "${ProjectName}-alerts"
+      DisplayName: E-commerce pipeline alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref AlertTopic
+
+  RawToBronzeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-raw-to-bronze-errors"
+      AlarmDescription: Raw-to-bronze Lambda emitted one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RawToBronzeFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  BronzeToSilverErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-bronze-to-silver-errors"
+      AlarmDescription: Bronze-to-silver Lambda emitted one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref BronzeToSilverFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  SilverToGoldErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-silver-to-gold-errors"
+      AlarmDescription: Silver-to-gold Lambda emitted one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SilverToGoldFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  RegisterCatalogErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-register-catalog-errors"
+      AlarmDescription: Catalog registration Lambda emitted one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RegisterCatalogFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  LockManagerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-lock-manager-errors"
+      AlarmDescription: Lock manager Lambda emitted one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LockManagerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  PipelineExecutionsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-pipeline-failures"
+      AlarmDescription: One or more Step Functions pipeline executions failed.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref PipelineStateMachine
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], []]
+
+  PipelineDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-pipeline"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Pipeline Lambda errors",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "metrics": [
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProjectName}-raw-to-bronze"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProjectName}-bronze-to-silver"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProjectName}-silver-to-gold"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProjectName}-register-catalog"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProjectName}-lock-manager"]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Step Functions executions",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "metrics": [
+                  ["AWS/States", "ExecutionsStarted", "StateMachineArn", "${PipelineStateMachine}"],
+                  ["AWS/States", "ExecutionsSucceeded", "StateMachineArn", "${PipelineStateMachine}"],
+                  ["AWS/States", "ExecutionsFailed", "StateMachineArn", "${PipelineStateMachine}"]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  RawBucket:
+    Description: Existing immutable raw bucket.
+    Value: !Ref RawBucketName
+  DataLakeBucket:
+    Description: Existing medallion data lake bucket.
+    Value: !Ref DataLakeBucketName
+  PipelineStateMachineArn:
+    Description: Standard Step Functions state machine ARN.
+    Value: !Ref PipelineStateMachine
+  PipelineLockTable:
+    Description: DynamoDB snapshot lock table.
+    Value: !Ref PipelineLockTable
+  PyArrowLayerArn:
+    Description: Pinned PyArrow layer ARN.
+    Value: !Ref PyArrowLayer
+  AthenaWorkGroup:
+    Description: Athena workgroup name, or disabled when the conditional resource is off.
+    Value: !If [CreateAthenaWorkGroupCondition, !Ref AthenaWorkGroup, "disabled"]

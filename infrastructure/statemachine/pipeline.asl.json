@@ -1,0 +1,255 @@
+{
+  "Comment": "Daily e-commerce medallion pipeline with a DynamoDB snapshot lock.",
+  "StartAt": "AcquireSnapshotLock",
+  "States": {
+    "AcquireSnapshotLock": {
+      "Type": "Task",
+      "Resource": "${LockManagerFunctionArn}",
+      "Parameters": {
+        "action": "acquire",
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "execution_name.$": "$$.Execution.Name",
+        "execution_arn.$": "$$.Execution.Id",
+        "raise_on_conflict": false
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnFailure"
+        }
+      ],
+      "ResultPath": "$.lock",
+      "Next": "LockAcquiredChoice"
+    },
+    "LockAcquiredChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.lock.status",
+          "StringEquals": "ACQUIRED",
+          "Next": "RawToBronze"
+        }
+      ],
+      "Default": "SnapshotLocked"
+    },
+    "RawToBronze": {
+      "Type": "Task",
+      "Resource": "${RawToBronzeFunctionArn}",
+      "Parameters": {
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "pipeline_execution_id.$": "$$.Execution.Id"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnFailure"
+        }
+      ],
+      "ResultPath": "$.bronze",
+      "Next": "BronzeToSilver"
+    },
+    "BronzeToSilver": {
+      "Type": "Task",
+      "Resource": "${BronzeToSilverFunctionArn}",
+      "Parameters": {
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "pipeline_execution_id.$": "$$.Execution.Id"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnFailure"
+        }
+      ],
+      "ResultPath": "$.silver",
+      "Next": "SilverToGold"
+    },
+    "SilverToGold": {
+      "Type": "Task",
+      "Resource": "${SilverToGoldFunctionArn}",
+      "Parameters": {
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "pipeline_execution_id.$": "$$.Execution.Id"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnFailure"
+        }
+      ],
+      "ResultPath": "$.gold",
+      "Next": "RegisterCatalog"
+    },
+    "RegisterCatalog": {
+      "Type": "Task",
+      "Resource": "${RegisterCatalogFunctionArn}",
+      "Parameters": {
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "pipeline_execution_id.$": "$$.Execution.Id"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnFailure"
+        }
+      ],
+      "ResultPath": "$.catalog",
+      "Next": "ReleaseSnapshotLock"
+    },
+    "ReleaseSnapshotLock": {
+      "Type": "Task",
+      "Resource": "${LockManagerFunctionArn}",
+      "Parameters": {
+        "action": "release",
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "execution_name.$": "$$.Execution.Name",
+        "ignore_missing": true
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.release_error",
+          "Next": "PipelineSucceededLockLeak"
+        }
+      ],
+      "Next": "PipelineSucceeded"
+    },
+    "ReleaseLockOnFailure": {
+      "Type": "Task",
+      "Resource": "${LockManagerFunctionArn}",
+      "Parameters": {
+        "action": "release",
+        "ingestion_date.$": "$.ingestion_date",
+        "run_id.$": "$.run_id",
+        "execution_name.$": "$$.Execution.Name",
+        "ignore_missing": true
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.release_error",
+          "Next": "PipelineFailed"
+        }
+      ],
+      "Next": "PipelineFailed"
+    },
+    "SnapshotLocked": {
+      "Type": "Fail",
+      "Error": "PipelineLockHeld",
+      "Cause": "Another execution holds an unexpired snapshot lock for this ingestion_date."
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineExecutionFailed",
+      "Cause": "A pipeline stage failed. Inspect CloudWatch logs and the latest failure manifest in S3."
+    },
+    "PipelineSucceeded": {
+      "Type": "Succeed"
+    },
+    "PipelineSucceededLockLeak": {
+      "Type": "Succeed"
+    }
+  }
+}

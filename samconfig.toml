@@ -1,0 +1,19 @@
+version = 0.1
+
+[default.global.parameters]
+region = "ap-south-1"
+
+[default.build.parameters]
+template = "infrastructure/template.yaml"
+
+[default.deploy.parameters]
+stack_name = "ecommerce-datapipeline-dev"
+template = "infrastructure/template.yaml"
+s3_prefix = "ecommerce-datapipeline"
+resolve_s3 = true
+capabilities = "CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+parameter_overrides = "ProjectName=ecommerce-datapipeline EnvironmentName=dev RawBucketName=amazon-ecommerce-raw DataLakeBucketName=amazon-ecommerce-data-lake CreateAthenaWorkGroup=true UpdateCatalogSchema=false"
+
+[default.validate.parameters]
+template = "infrastructure/template.yaml"
